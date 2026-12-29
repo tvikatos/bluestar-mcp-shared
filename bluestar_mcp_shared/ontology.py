@@ -2,7 +2,7 @@
 Bluestar MCP Shared Ontology-db RelationshipType Definitions
 
 A RelationshipType is one node with any number of FROM and TO edges to
-NodeTypes. This module is the single source of truth for reading one: every
+NodeTypes, ExternalDataTypes or ExternalSystemData types. This module is the single source of truth for reading one: every
 server loads RelationshipTypes in the same set-based shape, so no code path
 can read just the first FROM or TO it finds.
 
@@ -11,8 +11,8 @@ can read just the first FROM or TO it finds.
         "cardinality": "ONE" | "MANY" | None,
         "required": bool,
         "global_required": bool,     # (:Ontology)-[:HAS_RELATIONSHIP]->(rt)
-        "from_types": set[str],      # every (rt)-[:FROM]->(:NodeType|:ExternalDataType)
-        "to_types": set[str],        # every (rt)-[:TO]->(:NodeType|:ExternalDataType)
+        "from_types": set[str],      # every (rt)-[:FROM]->(:NodeType|:ExternalDataType|:ExternalSystemData)
+        "to_types": set[str],        # every (rt)-[:TO]->(:NodeType|:ExternalDataType|:ExternalSystemData)
         "properties": {name: {name, type, required, enum_values}},
         "rebac_out": "propagate" | "reference" | "none",   # default "propagate"
         "rebac_in": "propagate" | "reference" | "none",    # default "none"
@@ -31,6 +31,10 @@ can read just the first FROM or TO it finds.
 - ExternalDataType (Task 136): load_external_data_types, is_collection /
   is_collection_of (used by allows_from / allows_to), the built-in instance
   properties and external_data_bundle
+- ExternalSystemData (task-142): load_external_system_data, the built-in
+  instance properties (record_id key, reference), record_id_error and
+  external_system_data_bundle. Kept apart from ExternalDataType: an instance
+  is one record, never a collection, so cardinality and required apply
 """
 import logging
 
@@ -47,12 +51,12 @@ CALL {
     MATCH (o)-[:CONTAINS]->(rt:RelationshipType)
     CALL {
         WITH rt
-        OPTIONAL MATCH (rt)-[:FROM]->(f) WHERE f:NodeType OR f:ExternalDataType
+        OPTIONAL MATCH (rt)-[:FROM]->(f) WHERE f:NodeType OR f:ExternalDataType OR f:ExternalSystemData
         RETURN collect(DISTINCT f.name) AS from_types
     }
     CALL {
         WITH rt
-        OPTIONAL MATCH (rt)-[:TO]->(t) WHERE t:NodeType OR t:ExternalDataType
+        OPTIONAL MATCH (rt)-[:TO]->(t) WHERE t:NodeType OR t:ExternalDataType OR t:ExternalSystemData
         RETURN collect(DISTINCT t.name) AS to_types
     }
     CALL {
@@ -256,6 +260,108 @@ def external_data_bundle(external_data_type: dict, rel_types: dict) -> dict:
         "prop_defs": {name: dict(pd) for name, pd in EXTERNAL_DATA_PROP_DEFS.items()},
         "key_prop": EXTERNAL_DATA_KEY_PROP,
         "generated_key": True,
+        "lifecycle_id": None,
+        "states": [],
+        "transitions": [],
+        "rel_types": rel_types,
+    }
+
+
+# ---- task-142: ExternalSystemData ----
+#
+# An ExternalSystemData type (e.g. a Salesforce project) points at single
+# records in an external system: one KG node is one record, keyed by the
+# record's own ID (`record_id`, supplied, never generated). Like DocType and
+# ExternalDataType it is a standalone Ontology-db definition (not CONTAINS'd,
+# no HAS_PROPERTY, no lifecycle, no outgoing relationships), never
+# instantiated itself; KG nodes carry its name as their label. The agent
+# looks a record up live through the MCP connector the type names.
+#
+# Unlike an ExternalDataType it is not a collection: cardinality and
+# required apply to its instances as to a NodeType's. It is kept in its own
+# map, never in external_data_types, so is_collection() is never true for it.
+#
+#     {"name": str, "description": str | None, "system": str, "connector": str,
+#      "object": str, "url_template": str | None, "policy": str | None}
+
+EXTERNAL_SYSTEM_DATA_QUERY = """
+MATCH (es:ExternalSystemData)
+RETURN es.name AS name, es.description AS description, es.system AS system,
+       es.connector AS connector, es.object AS object, es.url_template AS url_template,
+       es.policy AS policy
+"""
+
+_EXTERNAL_SYSTEM_DATA_FIELDS = ("description", "system", "connector", "object", "url_template", "policy")
+
+
+def shape_external_system_data(rows) -> dict[str, dict]:
+    """EXTERNAL_SYSTEM_DATA_QUERY rows -> {name: definition}."""
+    return {
+        row["name"]: {"name": row["name"], **{f: row.get(f) for f in _EXTERNAL_SYSTEM_DATA_FIELDS}}
+        for row in (rows or []) if row.get("name") is not None
+    }
+
+
+async def load_external_system_data(driver, database: str) -> dict[str, dict]:
+    """Every ExternalSystemData type in the Ontology-db, as {name: definition} (with retry)."""
+    async def _read():
+        async with driver.session(database=database) as session:
+            result = await session.run(EXTERNAL_SYSTEM_DATA_QUERY)
+            return await result.data()
+
+    return shape_external_system_data(await with_retry(_read))
+
+
+def is_external_system_data(label: str, external_system_data: dict | None) -> bool:
+    """Whether `label` is an ExternalSystemData type."""
+    return bool(external_system_data) and label in external_system_data
+
+
+# Built-in properties of every ExternalSystemData instance, in the same shape
+# as an ontology bundle's prop_defs: the record's ID (the key, supplied) and
+# what people call it. Nothing else from the external system is ever stored.
+EXTERNAL_SYSTEM_KEY_PROP = "record_id"
+EXTERNAL_SYSTEM_PROP_DEFS = {
+    "record_id": _built_in("record_id", "STRING", required=True, is_key=True),
+    "reference": _built_in("reference", "STRING"),
+}
+
+
+def record_id_error(value, prop_name: str = EXTERNAL_SYSTEM_KEY_PROP) -> str | None:
+    """
+    A record_id is stored exactly as given: external IDs (Salesforce's among
+    them) are case-sensitive, so it is never trimmed or re-cased. Rejected:
+    a non-string, a blank value, or one with leading or trailing whitespace.
+    Returns the error, or None.
+    """
+    if not isinstance(value, str):
+        return f"Property '{prop_name}' must be a string, got {type(value).__name__}"
+    if not value.strip():
+        return f"Property '{prop_name}' must not be blank"
+    if value != value.strip():
+        return (
+            f"Property '{prop_name}' must not have leading or trailing whitespace "
+            f"(got {value!r}) — it is stored exactly as given"
+        )
+    return None
+
+
+def external_system_data_bundle(external_system_data: dict, rel_types: dict) -> dict:
+    """
+    An ontology-bundle-shaped definition for an ExternalSystemData label: the
+    built-in prop_defs, a supplied `record_id` key, no lifecycle, and the
+    RelationshipTypes with the label at either end (the label itself is in
+    their endpoint sets, so allows_from / allows_to need nothing extra). Its
+    own flag, is_external_system_data — never is_external_data_type, whose
+    collection rules must not apply.
+    """
+    return {
+        "node_type_exists": True,
+        "is_external_system_data": True,
+        "external_system_data": external_system_data,
+        "prop_defs": {name: dict(pd) for name, pd in EXTERNAL_SYSTEM_PROP_DEFS.items()},
+        "key_prop": EXTERNAL_SYSTEM_KEY_PROP,
+        "generated_key": False,
         "lifecycle_id": None,
         "states": [],
         "transitions": [],

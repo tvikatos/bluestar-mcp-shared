@@ -463,3 +463,122 @@ def test_external_data_bundle():
     assert bundle["prop_defs"] == EXTERNAL_DATA_PROP_DEFS and bundle["prop_defs"] is not EXTERNAL_DATA_PROP_DEFS
     assert bundle["rel_types"] is BP
     assert bundle["external_data_type"]["collection_of"] == {"Risk"}
+
+
+# ---- task-142: ExternalSystemData (made-up types and IDs) ----
+
+from bluestar_mcp_shared.ontology import (  # noqa: E402
+    EXTERNAL_SYSTEM_DATA_QUERY,
+    EXTERNAL_SYSTEM_KEY_PROP,
+    EXTERNAL_SYSTEM_PROP_DEFS,
+    external_system_data_bundle,
+    is_external_system_data,
+    load_external_system_data,
+    record_id_error,
+    shape_external_system_data,
+)
+
+ESD_ROWS = [
+    {"name": "XS_Project", "description": "A project in the CRM", "system": "ExampleCRM",
+     "connector": "example-crm", "object": "Project__c",
+     "url_template": "https://crm.example.com/{record_id}", "policy": "Read as the user"},
+    {"name": "XS_Account", "description": None, "system": "ExampleCRM", "connector": "example-crm",
+     "object": "Account", "url_template": None, "policy": None},
+]
+ESD = shape_external_system_data(ESD_ROWS)
+XS_ROWS = [
+    {"name": "HAS_XS_PROJECT", "from_types": ["Project", "Programme"], "to_types": ["XS_Project"]},
+    {"name": "FOR_XS_ACCOUNT", "from_types": ["XS_Project"], "to_types": ["XS_Account", "Client"],
+     "cardinality": "ONE"},
+]
+XS = shape_relationship_types(XS_ROWS)
+
+
+def test_relationship_types_subquery_accepts_external_system_data_at_both_ends():
+    q = ontology.RELATIONSHIP_TYPES_SUBQUERY
+    assert "WHERE f:NodeType OR f:ExternalDataType OR f:ExternalSystemData" in q
+    assert "WHERE t:NodeType OR t:ExternalDataType OR t:ExternalSystemData" in q
+
+
+def test_external_system_data_shape():
+    assert ESD["XS_Project"] == {
+        "name": "XS_Project", "description": "A project in the CRM", "system": "ExampleCRM",
+        "connector": "example-crm", "object": "Project__c",
+        "url_template": "https://crm.example.com/{record_id}", "policy": "Read as the user",
+    }
+    assert ESD["XS_Account"]["url_template"] is None
+    assert shape_external_system_data(None) == {}
+    assert shape_external_system_data([{"name": None, "system": "x"}]) == {}
+
+
+def test_load_external_system_data():
+    class Result:
+        async def data(self):
+            return ESD_ROWS
+
+    class Session(FakeSession):
+        async def run(self, query, **params):
+            self.driver.calls.append((query, params))
+            return Result()
+
+    class Driver(FakeDriver):
+        def session(self, database=None):
+            return Session(self)
+
+    driver = Driver(None)
+    assert asyncio.run(load_external_system_data(driver, "neo4j")) == ESD
+    assert driver.calls[0][0] == EXTERNAL_SYSTEM_DATA_QUERY
+
+
+def test_mixed_endpoint_sets():
+    # the label itself is in the set: no external_data_types needed, and never a collection
+    assert XS["HAS_XS_PROJECT"].allows_from("Project") and XS["HAS_XS_PROJECT"].allows_from("Programme")
+    assert XS["HAS_XS_PROJECT"].allows_to("XS_Project")
+    assert not XS["HAS_XS_PROJECT"].allows_to("XS_Account")
+    assert XS["FOR_XS_ACCOUNT"].allows_from("XS_Project")
+    assert XS["FOR_XS_ACCOUNT"].allows_to("XS_Account") and XS["FOR_XS_ACCOUNT"].allows_to("Client")
+    assert not XS["FOR_XS_ACCOUNT"].allows_from("Project", EDTS)
+    assert not is_collection("XS_Project", EDTS)
+    assert is_external_system_data("XS_Project", ESD) and not is_external_system_data("Project", ESD)
+    assert not is_external_system_data("XS_Project", None)
+
+
+def test_external_system_prop_defs():
+    assert set(EXTERNAL_SYSTEM_PROP_DEFS) == {"record_id", "reference"}
+    assert EXTERNAL_SYSTEM_KEY_PROP == "record_id"
+    key = EXTERNAL_SYSTEM_PROP_DEFS["record_id"]
+    assert (key["type"], key["is_key"], key["generated"], key["required"]) == ("STRING", True, False, True)
+    assert EXTERNAL_SYSTEM_PROP_DEFS["reference"]["required"] is False
+
+
+@pytest.mark.parametrize("value", ["a0X000000000001AAA", "a0x000000000001aaa", "0", "XS 1"])
+def test_record_id_accepted_and_kept_as_given(value):
+    assert record_id_error(value) is None
+
+
+@pytest.mark.parametrize("value,message", [
+    ("", "Property 'record_id' must not be blank"),
+    ("   ", "Property 'record_id' must not be blank"),
+    (" a0X000000000001AAA", "Property 'record_id' must not have leading or trailing whitespace "
+                            "(got ' a0X000000000001AAA') — it is stored exactly as given"),
+    ("a0X000000000001AAA\n", "Property 'record_id' must not have leading or trailing whitespace "
+                             "(got 'a0X000000000001AAA\\n') — it is stored exactly as given"),
+    (12345, "Property 'record_id' must be a string, got int"),
+    (None, "Property 'record_id' must be a string, got NoneType"),
+])
+def test_record_id_rejected(value, message):
+    assert record_id_error(value) == message
+
+
+def test_record_id_error_names_the_property():
+    assert record_id_error("", "target_key_value") == "Property 'target_key_value' must not be blank"
+
+
+def test_external_system_data_bundle():
+    bundle = external_system_data_bundle(ESD["XS_Project"], XS)
+    assert bundle["node_type_exists"] and bundle["is_external_system_data"]
+    assert "is_external_data_type" not in bundle
+    assert (bundle["key_prop"], bundle["generated_key"], bundle["lifecycle_id"]) == ("record_id", False, None)
+    assert bundle["prop_defs"] == EXTERNAL_SYSTEM_PROP_DEFS and bundle["prop_defs"] is not EXTERNAL_SYSTEM_PROP_DEFS
+    assert bundle["rel_types"] is XS
+    assert bundle["external_system_data"]["connector"] == "example-crm"
