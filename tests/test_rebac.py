@@ -297,3 +297,31 @@ def test_external_data_instances_are_collected_into_scope(monkeypatch):
     key_map = dict(KEY_MAP, Stakeholder="email", RiskRegister="id")
     scope = asyncio.run(compute_scope(GraphSession(), ("BS_user", "st@example.com"), rel_types, key_map))
     assert scope.full == {"Stakeholder": {"st@example.com"}, "RiskRegister": {"RiskRegister-1"}}
+
+
+# ---- task-142: ExternalSystemData instances are scoped by record_id ----
+
+def test_label_key_map_query_includes_external_system_data():
+    assert "MATCH (es:ExternalSystemData)" in rebac.LABEL_KEY_MAP_QUERY
+    assert "RETURN es.name AS label, 'record_id' AS key_prop" in rebac.LABEL_KEY_MAP_QUERY
+
+
+def test_key_map_rows_map_external_system_data_to_record_id():
+    key_map = rebac.label_key_map_from_rows([{"label": "XS_Project", "key_prop": "record_id"},
+                                             {"label": "Project", "key_prop": "id"}])
+    assert key_map["XS_Project"] == "record_id"
+
+
+def test_external_system_data_instances_are_collected_by_record_id(monkeypatch):
+    # (Project)-[:HAS_XS_PROJECT]->(XS_Project): followed by name, keyed by record_id, case kept
+    nodes = dict(NODES, xs=(["XS_Project"], {"record_id": "a0X000000000001AAA", "reference": "XP-1"}))
+    edges = EDGES + [("HAS_XS_PROJECT", "projectA", "xs")]
+    monkeypatch.setattr(sys.modules[__name__], "NODES", nodes)
+    monkeypatch.setattr(sys.modules[__name__], "EDGES", edges)
+    rel_types = dict(REL_TYPES, **shape_relationship_types([
+        {"name": "HAS_XS_PROJECT", "from_types": ["Project"], "to_types": ["XS_Project"],
+         "rebac_out": "propagate", "rebac_in": "none"},
+    ]))
+    key_map = dict(KEY_MAP, XS_Project="record_id")
+    scope = asyncio.run(compute_scope(GraphSession(), ("Project", "P-A"), rel_types, key_map))
+    assert scope.full["XS_Project"] == {"a0X000000000001AAA"}

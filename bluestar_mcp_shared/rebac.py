@@ -239,8 +239,9 @@ async def compute_scope(session, start: tuple[str, object], rel_types, key_map: 
 
 # {label: key_prop} for every NodeType with an is_key HAS_PROPERTY, plus 'id'
 # for every TextType, DocType and ExternalDataType (Task 136: their instances
-# are scoped like any node); the reserved system label Chunk is added in
-# code ('id' too), since it is never modelled in the Ontology-db.
+# are scoped like any node), plus 'record_id' for every ExternalSystemData
+# type (task-142); the reserved system label Chunk is added in code ('id'
+# too), since it is never modelled in the Ontology-db.
 LABEL_KEY_MAP_QUERY = """
 MATCH (nt:NodeType)-[r:HAS_PROPERTY]->(pd:PropertyDef) WHERE r.is_key = true
 RETURN nt.name AS label, pd.name AS key_prop
@@ -253,6 +254,9 @@ RETURN dt.name AS label, 'id' AS key_prop
 UNION
 MATCH (et:ExternalDataType)
 RETURN et.name AS label, 'id' AS key_prop
+UNION
+MATCH (es:ExternalSystemData)
+RETURN es.name AS label, 'record_id' AS key_prop
 """
 
 

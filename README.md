@@ -188,6 +188,20 @@ An `ExternalDataType` (e.g. `RiskRegister`) is a pointer to a user's own sheet: 
   `check_external_data_properties(properties)` checks types (coercing in place) and the URL. `external_data_bundle(edt, rel_types)` gives a server an ontology-bundle-shaped definition for an ExternalDataType label.
 - **Scope:** `LABEL_KEY_MAP_QUERY` maps every ExternalDataType to `id`, so instances are scoped like any node, in both tiers.
 
+### ExternalSystemData (task-142)
+
+An `ExternalSystemData` type (e.g. a Salesforce project) points at **single records** in an external system: one KG node is one record, and the agent looks it up live through the MCP connector the type names (the servers never call the system). Like DocType and ExternalDataType it is a standalone Ontology-db definition (not contained by an Ontology, no `HAS_PROPERTY`, no lifecycle, no outgoing relationships), never instantiated itself; KG instances carry its name as their label.
+
+- `load_external_system_data(driver, database)` returns `{name: {name, description, system, connector, object, url_template, policy}}`.
+- RelationshipType `FROM` / `TO` may point at one, mixed freely with NodeTypes; the label itself is in the endpoint set, so `allows_from` / `allows_to` need nothing extra.
+- **Not a collection.** Cardinality and `required` apply to its instances as to a NodeType's. Keep the definitions in their own map, never in `external_data_types`, so `is_collection()` is never true for them.
+- **Built-in instance properties**, the same for every type, as `EXTERNAL_SYSTEM_PROP_DEFS`:
+  - `record_id`: STRING, the key, supplied (never generated);
+  - `reference`: STRING, optional — what people call the record (a number or a name).
+
+  `record_id` is stored exactly as given: external IDs are case-sensitive. `record_id_error(value)` rejects a non-string, a blank value, or surrounding whitespace, and never trims; every server uses it. `external_system_data_bundle(definition, rel_types)` gives a server a bundle for the label, flagged `is_external_system_data` (never `is_external_data_type`).
+- **Scope:** `LABEL_KEY_MAP_QUERY` maps every ExternalSystemData type to `record_id`, so instances are scoped by their record ID, in both tiers.
+
 ### ReBAC scope filters
 
 `rebac_out` / `rebac_in` say how ReBAC's scope walk crosses a relationship of the type, per graph direction (out: FROM → TO, in: TO → FROM): `propagate` puts the node reached in full scope and continues from it; `reference` puts it in read-only scope and stops there; `none` never crosses. A missing property means the default; the defaults reproduce the old single outgoing walk.
